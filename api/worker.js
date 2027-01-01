@@ -58,6 +58,7 @@ async function loadAccount(env, apiKey) {
 }
 async function saveAccount(env, hash, state) {
   state._savedAt = Date.now();
+  state._rev = (Number(state._rev) || 0) + 1;
   await primaryDb(env).prepare(
     'INSERT INTO accounts (hash, state, updated_at) VALUES (?, ?, ?) ' +
     'ON CONFLICT(hash) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at'
@@ -314,12 +315,18 @@ export default {
         if (!incoming || typeof incoming !== 'object' || !Number.isFinite(Number(incoming.wallet))) {
           return err(400, 'BAD_STATE', 'Body must be { state: { wallet, positions, orders, history, ... } }');
         }
-        if ((incoming._savedAt || 0) < (state._savedAt || 0)) {
+        // Revision check: a client may only overwrite the exact server
+        // revision it last saw. Stale pages can never wipe newer trades.
+        if (incoming._baseRev != null && state._rev != null && incoming._baseRev !== state._rev) {
+          return json({ ok: true, applied: false, reason: 'server state changed since your last sync', state });
+        }
+        if (incoming._baseRev == null && (incoming._savedAt || 0) < (state._savedAt || 0)) {
           return json({ ok: true, applied: false, reason: 'server state is newer', state });
         }
-        const merged = { ...defaultState(), ...incoming };
+        const merged = { ...defaultState(), ...incoming, _rev: state._rev };
+        delete merged._baseRev;
         await saveAccount(env, hash, merged);
-        return json({ ok: true, applied: true, account: accountView(merged) });
+        return json({ ok: true, applied: true, rev: merged._rev, account: accountView(merged) });
       }
 
       const { marks, changed } = await runEngine(state);

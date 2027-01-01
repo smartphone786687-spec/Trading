@@ -2613,6 +2613,7 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
   const API_BASE = 'https://mudrex-practice-api.smartphone786687.workers.dev';
   const API_KEY_STORAGE = 'mpx_api_key';
   let apiKey = null;
+  let apiBaseRev = null;
   let apiSaveTimer = null;
   try { apiKey = localStorage.getItem(API_KEY_STORAGE) || null; } catch {}
 
@@ -2641,8 +2642,9 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
   async function saveToApi() {
     if (!apiKey) return false;
     try {
-      const r = await apiFetch('/api/v1/state', { method: 'PUT', body: JSON.stringify({ state }) });
-      if (r.applied === false && r.state) applyCloudState(r.state);
+      const r = await apiFetch('/api/v1/state', { method: 'PUT', body: JSON.stringify({ state: { ...state, _baseRev: apiBaseRev } }) });
+      if (r.applied === false && r.state) { applyCloudState(r.state); apiBaseRev = r.state._rev ?? apiBaseRev; }
+      else if (r.rev != null) apiBaseRev = r.rev;
       setApiStatus('🔑 API synced · ' + fmtINR(state.wallet));
       return true;
     } catch (e) {
@@ -2656,11 +2658,11 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
       setApiStatus('🔑 Loading your API account…');
       const r = await apiFetch('/api/v1/state');
       const serverState = r.state;
-      if (serverState && (serverState._savedAt || 0) > (state._savedAt || 0)) {
+      if (serverState) {
+        // Server is the source of truth on load/connect.
         applyCloudState(serverState);
+        apiBaseRev = serverState._rev ?? null;
         toast('API account loaded — balance ' + fmtINR(state.wallet), 'ok');
-      } else {
-        await saveToApi();
       }
       setApiStatus('🔑 API synced · ' + fmtINR(state.wallet));
     } catch (e) {
@@ -2677,17 +2679,16 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
     return apiKey;
   }
   async function connectApiKey(key) {
-    apiKey = String(key || '').trim();
+    apiKey = String(key || '').replace(/\s+/g, ''); // tolerate copy-paste spaces/newlines
     if (!apiKey) throw new Error('Paste your API key first');
     const r = await apiFetch('/api/v1/state');
     try { localStorage.setItem(API_KEY_STORAGE, apiKey); } catch {}
-    if (r.state && (r.state._savedAt || 0) > (state._savedAt || 0)) applyCloudState(r.state);
-    else await saveToApi();
+    if (r.state) { applyCloudState(r.state); apiBaseRev = r.state._rev ?? null; }
     setApiStatus('🔑 API synced · ' + fmtINR(state.wallet));
     return apiKey;
   }
   function disconnectApi() {
-    apiKey = null;
+    apiKey = null; apiBaseRev = null;
     try { localStorage.removeItem(API_KEY_STORAGE); } catch {}
     setApiStatus('🔑 API: not connected — this device only');
   }
