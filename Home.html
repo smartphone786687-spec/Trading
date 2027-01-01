@@ -622,7 +622,7 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
       <!-- LIVE TOTAL INR FUTURES BALANCE & FEES DEDUCTED SUMMARY -->
       <div class="wallet-mini-bar" id="fundTriggerBtn" title="Tap to set or add total Futures Balance">
         <div class="wmb-col">
-          <small>Total INR Futures Bal ✎</small>
+          <small>Total Bal · after fees ✎</small>
           <b id="totalWalletDisplay">₹1,00,000.00</b>
         </div>
         <div class="wmb-col">
@@ -633,6 +633,10 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
           <small>Fees + GST Paid</small>
           <b id="totalFeesDisplay" class="neg">₹0.00</b>
         </div>
+      </div>
+      <div class="meta-row" style="margin-top:-4px">
+        <span>Equity (uP&amp;L − est. exit fee): <b id="equityDisplay">₹1,00,000.00</b></span>
+        <span id="lastFeeDisplay" class="muted">No fee deducted yet</span>
       </div>
 
       <div class="bal-row">
@@ -719,8 +723,9 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
   // =========================================================================
   // 1. PERSISTENCE: COOKIES + LOCALSTORAGE DUAL SYNC
   // =========================================================================
-  const STORAGE_KEY = 'mudrex_mobile_practice_v4';
-  const COOKIE_PREFIX = 'mfx4_';
+  const STORAGE_KEY = 'mudrex_mobile_practice_v5';
+  const COOKIE_PREFIX = 'mfx5_';
+  const LEGACY_COOKIE_PREFIX = 'mfx4_';
 
   const defaultState = {
     wallet: 100000,
@@ -742,24 +747,55 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
     positions: [],
     orders: [],
     history: [],
+    lastFee: null,
     _savedAt: 0
   };
 
-  function writeCookies(obj) {
+  // Cookies must be scoped to this page's own path. On GitHub Pages the site
+  // lives under /<repo>/, so path=/ cookies were shared with every other
+  // github.io site and the old 4-chunk cap silently truncated larger states,
+  // which made the saved balance (including deducted fees) fail to reload.
+  function cookiePath() {
     try {
-      const compact = { ...obj, history: (obj.history || []).slice(0, 18) };
-      const encoded = encodeURIComponent(JSON.stringify(compact));
-      const chunkSize = 3200;
-      const chunks = Math.min(4, Math.ceil(encoded.length / chunkSize));
-      const maxAge = 60 * 60 * 24 * 365;
-      document.cookie = `${COOKIE_PREFIX}n=${chunks}; max-age=${maxAge}; path=/; SameSite=Lax`;
-      for (let i = 0; i < chunks; i++) {
-        document.cookie = `${COOKIE_PREFIX}${i}=${encoded.slice(i * chunkSize, (i + 1) * chunkSize)}; max-age=${maxAge}; path=/; SameSite=Lax`;
-      }
-    } catch {}
+      const path = location.pathname || '/';
+      if (path.endsWith('/')) return path;
+      return path.slice(0, path.lastIndexOf('/') + 1) || '/';
+    } catch { return '/'; }
+  }
+  function cookieAttrs(maxAge) {
+    const secure = (typeof location !== 'undefined' && location.protocol === 'https:') ? '; Secure' : '';
+    return `; max-age=${maxAge}; path=${cookiePath()}; SameSite=Lax${secure}`;
   }
 
-  function readCookies() {
+  function writeCookies(obj) {
+    try {
+      const chunkSize = 3000;
+      const maxChunks = 16;
+      // Trim only the oldest history until the whole state fits the cookies;
+      // balance, fees, positions and orders are never truncated.
+      let encoded = '';
+      for (const keep of [12, 6, 3, 0]) {
+        const compact = { ...obj, history: (obj.history || []).slice(0, keep) };
+        encoded = encodeURIComponent(JSON.stringify(compact));
+        if (encoded.length <= chunkSize * maxChunks) break;
+      }
+      const chunks = Math.max(1, Math.ceil(encoded.length / chunkSize));
+      const maxAge = 60 * 60 * 24 * 365;
+      document.cookie = `${COOKIE_PREFIX}n=${chunks}${cookieAttrs(maxAge)}`;
+      for (let i = 0; i < chunks; i++) {
+        document.cookie = `${COOKIE_PREFIX}${i}=${encoded.slice(i * chunkSize, (i + 1) * chunkSize)}${cookieAttrs(maxAge)}`;
+      }
+      // Remove stale chunks left over from an earlier, larger state.
+      for (let i = chunks; i < maxChunks; i++) {
+        if (document.cookie.includes(`${COOKIE_PREFIX}${i}=`)) {
+          document.cookie = `${COOKIE_PREFIX}${i}=${cookieAttrs(0)}`;
+        }
+      }
+      return document.cookie.includes(`${COOKIE_PREFIX}n=${chunks}`);
+    } catch { return false; }
+  }
+
+  function readCookies(prefix = COOKIE_PREFIX) {
     try {
       if (!document.cookie) return null;
       const map = {};
@@ -767,33 +803,60 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
         const idx = p.indexOf('=');
         if (idx > -1) map[p.slice(0, idx).trim()] = p.slice(idx + 1).trim();
       });
-      const n = Number(map[COOKIE_PREFIX + 'n']);
+      const n = Number(map[prefix + 'n']);
       if (!n || n < 1) return null;
       let s = '';
       for (let i = 0; i < n; i++) {
-        if (map[COOKIE_PREFIX + i] === undefined) return null;
-        s += map[COOKIE_PREFIX + i];
+        if (map[prefix + i] === undefined) return null;
+        s += map[prefix + i];
       }
       return JSON.parse(decodeURIComponent(s));
     } catch { return null; }
   }
 
+  function cloneDefault() {
+    try { return structuredClone(defaultState); }
+    catch { return JSON.parse(JSON.stringify(defaultState)); }
+  }
+
   function loadState() {
-    let ls = null, ck = null;
+    const candidates = [];
     try {
-      const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('mudrex_futures_practice_v3');
-      if (raw) ls = JSON.parse(raw);
+      for (const key of [STORAGE_KEY, 'mudrex_mobile_practice_v4', 'mudrex_futures_practice_v3']) {
+        const raw = localStorage.getItem(key);
+        if (raw) { try { candidates.push(JSON.parse(raw)); } catch {} }
+      }
     } catch {}
-    ck = readCookies();
-    const best = (ls && ck) ? ((ls._savedAt || 0) >= (ck._savedAt || 0) ? ls : ck) : (ls || ck);
-    const merged = best ? { ...structuredClone(defaultState), ...best } : structuredClone(defaultState);
+    const ck = readCookies() || readCookies(LEGACY_COOKIE_PREFIX);
+    if (ck) candidates.push(ck);
+    candidates.sort((a, b) => (b._savedAt || 0) - (a._savedAt || 0));
+    const best = candidates[0] || null;
+    const merged = best ? { ...cloneDefault(), ...best } : cloneDefault();
     const lv = Math.round(Number(merged.leverage));
     merged.leverage = (Number.isFinite(lv) && lv >= 1 && lv <= 100) ? lv : 3;
-    if (!Number.isFinite(merged.totalFeesPaid)) {
-      const histFees = (merged.history || []).reduce((s, h) => s + (Number(h.fees) || 0), 0);
-      const posFees = (merged.positions || []).reduce((s, p) => s + (p.feeDeductedOnOpen ? (Number(p.entryFee) || 0) : 0), 0);
-      merged.totalFeesPaid = histFees + posFees;
+    if (!Array.isArray(merged.positions)) merged.positions = [];
+    if (!Array.isArray(merged.orders)) merged.orders = [];
+    if (!Array.isArray(merged.history)) merged.history = [];
+    if (!Number.isFinite(Number(merged.wallet))) merged.wallet = defaultState.wallet;
+    merged.wallet = Number(merged.wallet);
+    // Older builds could store a fee as a fraction (0.0005) instead of a
+    // percent (0.05), which made the fee ~100x too small to see in the
+    // balance. Normalise that, and GST stored as 18 instead of 0.18.
+    for (const k of ['takerFee', 'makerFee']) {
+      let v = Number(merged[k]);
+      if (!Number.isFinite(v) || v < 0) v = defaultState[k];
+      if (v > 0 && v < 0.005) v = v * 100;
+      merged[k] = v;
     }
+    let gst = Number(merged.gstRate);
+    if (!Number.isFinite(gst) || gst < 0) gst = 0.18;
+    if (gst > 1) gst = gst / 100;
+    merged.gstRate = gst;
+    // Fees-paid counter must never be lower than the fees already recorded
+    // in history + open positions.
+    const histFees = merged.history.reduce((s, h) => s + (Number(h.fees) || 0), 0);
+    const posFees = merged.positions.reduce((s, p) => s + (p.feeDeductedOnOpen ? (Number(p.entryFee) || 0) : 0), 0);
+    merged.totalFeesPaid = Math.max(Number(merged.totalFeesPaid) || 0, histFees + posFees);
     return merged;
   }
 
@@ -1482,6 +1545,19 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
     return calcFeeBreakdown(notional, maker).total;
   }
 
+  // THE fee deduction: every entry/exit fee + GST comes straight out of the
+  // total balance (state.wallet) here, exactly, with no floor at zero hiding
+  // part of it. Margin is only locked (see getAvail), never spent, so:
+  //   total balance after a round trip = before + gross P&L - entry fee
+  //                                      - exit fee + funding.
+  function deductFeeFromWallet(amount, label) {
+    const fee = Math.max(0, Number(amount) || 0);
+    state.wallet = (Number(state.wallet) || 0) - fee;
+    state.totalFeesPaid = (Number(state.totalFeesPaid) || 0) + fee;
+    if (fee > 0) state.lastFee = { amount: fee, label, at: Date.now() };
+    return fee;
+  }
+
   function getUsedMargin() {
     return state.positions.reduce((s, p) => s + p.margin, 0) + state.orders.reduce((s, o) => s + o.margin, 0);
   }
@@ -1520,6 +1596,24 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
     $('totalWalletDisplay').textContent = fmtINR(state.wallet);
     $('balDisplay').textContent = fmtINR(getAvail());
     $('totalFeesDisplay').textContent = (state.totalFeesPaid > 0 ? '-' : '') + fmtINR(state.totalFeesPaid || 0);
+    // Equity = total balance (entry fees already deducted from it) plus
+    // unrealised gross P&L, minus the exit fee still to be deducted.
+    const equity = (Number(state.wallet) || 0) + state.positions.reduce((sum, p) => {
+      const x = getPositionPnl(p);
+      return sum + x.gross - x.estExitFee;
+    }, 0);
+    const eqEl = $('equityDisplay');
+    if (eqEl) eqEl.textContent = fmtINR(equity);
+    const lfEl = $('lastFeeDisplay');
+    if (lfEl) {
+      if (state.lastFee && state.lastFee.amount > 0) {
+        lfEl.textContent = `Last fee: -${fmtINR(state.lastFee.amount)} (${state.lastFee.label})`;
+        lfEl.className = 'neg';
+      } else {
+        lfEl.textContent = 'No fee deducted yet';
+        lfEl.className = 'muted';
+      }
+    }
     const pc = $('cntPos'), oc = $('cntOrd');
     pc.textContent = state.positions.length; pc.classList.toggle('show', state.positions.length > 0);
     oc.textContent = state.orders.length; oc.classList.toggle('show', state.orders.length > 0);
@@ -1616,9 +1710,8 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
   function openPos(symbol, side, entry, margin, leverage, marginMode, tp, sl, maker) {
     const notional = margin * leverage;
     const feeObj = calcFeeBreakdown(notional, maker);
-    // Deduct Mudrex Entry Trading Fee + 18% GST immediately from Total INR Futures Balance
-    state.wallet = Math.max(0, state.wallet - feeObj.total);
-    state.totalFeesPaid = (state.totalFeesPaid || 0) + feeObj.total;
+    // Deduct Mudrex entry fee + 18% GST immediately from the total balance.
+    deductFeeFromWallet(feeObj.total, 'Entry fee + GST');
     const c = coins.get(symbol);
     const nextFundAt = (c && c.nextFunding) ? c.nextFunding : (Date.now() + 8 * 3600 * 1000);
     state.positions.unshift({
@@ -1635,6 +1728,7 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
       at: new Date().toLocaleString()
     });
     saveState();
+    updateBalanceUI();
     return feeObj.total;
   }
 
@@ -1653,13 +1747,13 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
 
     // If position was migrated from an older version before open-deduction existed, also deduct eFee now
     const unpaidEntryFee = p.feeDeductedOnOpen ? 0 : eFee;
-    state.wallet = Math.max(0, state.wallet + gross - xFee - unpaidEntryFee);
-    state.totalFeesPaid = (state.totalFeesPaid || 0) + xFee + unpaidEntryFee;
+    state.wallet = (Number(state.wallet) || 0) + gross;
+    deductFeeFromWallet(xFee + unpaidEntryFee, unpaidEntryFee > 0 ? 'Exit + entry fee + GST' : 'Exit fee + GST');
 
     const net = gross - eFee - xFee + fNet;
     state.history.unshift({
       symbol: p.symbol, side: p.side, leverage: p.leverage, entry: p.entry, exit: mp,
-      margin: cMar, fees: eFee + xFee, funding: fNet, net, roi: cMar > 0 ? (net / cMar) * 100 : 0,
+      margin: cMar, gross, entryFee: eFee, exitFee: xFee, fees: eFee + xFee, funding: fNet, net, roi: cMar > 0 ? (net / cMar) * 100 : 0,
       reason, at: new Date().toLocaleString()
     });
 
@@ -1697,7 +1791,7 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
       const cObj = coins.get(p.symbol);
       if (p.nextFundingAt && nowMs >= p.nextFundingAt && cObj && Number.isFinite(cObj.funding)) {
         const fundAmt = p.notional * cObj.funding * (p.side === 'LONG' ? -1 : 1);
-        state.wallet = Math.max(0, state.wallet + fundAmt);
+        state.wallet = (Number(state.wallet) || 0) + fundAmt;
         p.fundingNet = (p.fundingNet || 0) + fundAmt;
         p.nextFundingAt = (cObj.nextFunding && cObj.nextFunding > nowMs) ? cObj.nextFunding : (nowMs + 8 * 3600 * 1000);
         saveState();
@@ -1741,7 +1835,7 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
     const el = $('tabPositions');
     if (!state.positions.length) { el.innerHTML = '<div class="empty-box">No open positions yet.</div>'; return; }
     el.innerHTML = `<div class="card-list">${state.positions.map(p => {
-      const { mp, net, roi } = getPositionPnl(p);
+      const { mp, net, roi, estExitFee } = getPositionPnl(p);
       return `<div class="m-card">
         <div class="m-card-head">
           <div style="display:flex;align-items:center;gap:7px">
@@ -1759,7 +1853,8 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
           <div><small>Mark</small><b>$${fmtP(mp)}</b></div>
           <div><small>Est. Liq</small><b class="warn">$${fmtP(p.liq)}</b></div>
           <div><small>Margin</small><b>${fmtINR(p.margin)}</b></div>
-          <div><small>Entry Fee + GST</small><b class="neg">-${fmtINR(p.entryFee)}</b></div>
+          <div><small>Entry Fee + GST (deducted)</small><b class="neg">-${fmtINR(p.entryFee)}</b></div>
+          <div><small>Est. Exit Fee + GST</small><b class="neg">-${fmtINR(estExitFee)}</b></div>
           <div><small>Funding</small><b class="${(p.fundingNet||0) >= 0 ? 'pos' : 'neg'}">${(p.fundingNet||0) >= 0 ? '+' : ''}${fmtINR(p.fundingNet||0)}</b></div>
         </div>
         <div class="m-card-acts">
@@ -1808,7 +1903,8 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
       </div>
       <div class="m-card-grid">
         <div><small>Entry → Exit</small><b>$${fmtP(h.entry)} → $${fmtP(h.exit)}</b></div>
-        <div><small>Fees + 18% GST</small><b class="neg">-${fmtINR(h.fees)}</b></div>
+        <div><small>Gross P&amp;L</small><b class="${(h.gross ?? h.net + h.fees) >= 0 ? 'pos' : 'neg'}">${(h.gross ?? h.net + h.fees) >= 0 ? '+' : ''}${fmtINR(h.gross ?? h.net + h.fees)}</b></div>
+        <div><small>Fees + 18% GST (deducted)</small><b class="neg">-${fmtINR(h.fees)}</b></div>
         <div><small>Reason / Fund</small><b>${h.reason}${h.funding ? ' · ' + fmtINR(h.funding) : ''}</b></div>
       </div>
     </div>`).join('')}</div>`;
@@ -2043,7 +2139,7 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
         $('sReset').textContent = 'Tap Again to Reset';
         return;
       }
-      state.wallet = 100000; state.initialFund = 100000; state.totalFeesPaid = 0;
+      state.wallet = 100000; state.initialFund = 100000; state.totalFeesPaid = 0; state.lastFee = null;
       state.positions = []; state.orders = []; state.history = [];
       saveState(); updateBalanceUI(); updateChartPosStrip(); updateTradeEstimates(); drawChart(); switchSheetTab('trade');
       toast('Account reset to ₹1,00,000', 'info'); closeSheet();
@@ -2190,6 +2286,8 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
 
   window.addEventListener('resize', drawChart);
   window.addEventListener('beforeunload', saveState);
+  window.addEventListener('pagehide', saveState);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) saveState(); });
   setInterval(updateHeaderAndStats, 1000);
 
   // =========================================================================
