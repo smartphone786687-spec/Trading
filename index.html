@@ -645,9 +645,9 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
         <span id="lastFeeDisplay" class="muted">No fee deducted yet</span>
       </div>
       <div class="meta-row" style="margin-top:-4px;align-items:center">
-        <span id="cloudStatus">☁ Cloud sync: off — this device only</span>
+        <span id="cloudStatus">🔑 API: not connected — this device only</span>
         <span style="display:flex;gap:6px">
-          <button class="cloud-btn" id="cloudAuthBtn">Sign in to sync</button>
+          <button class="cloud-btn" id="cloudAuthBtn">Connect API</button>
           <button class="cloud-btn reset" id="resetAccountBtn">Reset account</button>
         </span>
       </div>
@@ -881,6 +881,7 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
     writeCookies(state);
     scheduleCloudSave();
+    scheduleApiSave();
   }
 
   let state = loadState();
@@ -2142,7 +2143,7 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
         <b style="color:#fff">Practice API</b> — any script or AI agent on this page can trade with:<br>
         <code style="color:#c7cbd3">await PracticeAPI.placeOrder({symbol:'BANANA', side:'LONG', margin:1000, leverage:3})</code><br>
         Also: <code style="color:#c7cbd3">getAccount() · getPositions() · closePosition(id) · getHistory() · resetAccount()</code>.
-        Sign in above and the same account loads on every device.
+        Connect your API key above and the same account loads on every device. REST API docs are in API.md in the GitHub repo.
       </div>
       <div style="display:flex;gap:8px">
         <button class="proceed-btn ready-long" style="margin:0" id="sSave">Save</button>
@@ -2596,10 +2597,150 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
     resetAccount,
     signIn: cloudSignIn,
     signOut: async () => { await saveToCloud(); if (typeof firebase !== 'undefined') await firebase.auth().signOut(); },
-    syncNow: saveToCloud,
+    syncNow: async () => (apiKey ? saveToApi() : saveToCloud()),
+    get apiBase() { return API_BASE; },
+    apiKey: () => apiKey,
+    createApiKey, connectApiKey, disconnectApi,
     user: () => cloudUser ? { email: cloudUser.email, uid: cloudUser.uid } : null
   };
   window.MudrexPracticeAPI = window.PracticeAPI;
+
+
+  // =========================================================================
+  // 10b. REST API SYNC — same practice account on every device via API key
+  // API: https://mudrex-practice-api.smartphone786687.workers.dev (Cloudflare)
+  // =========================================================================
+  const API_BASE = 'https://mudrex-practice-api.smartphone786687.workers.dev';
+  const API_KEY_STORAGE = 'mpx_api_key';
+  let apiKey = null;
+  let apiSaveTimer = null;
+  try { apiKey = localStorage.getItem(API_KEY_STORAGE) || null; } catch {}
+
+  function setApiStatus(text) {
+    const el = $('cloudStatus');
+    if (el) el.textContent = text;
+    const btn = $('cloudAuthBtn');
+    if (btn) btn.textContent = apiKey ? 'API connected ✓' : 'Connect API';
+  }
+  async function apiFetch(path, opts = {}) {
+    const r = await fetch(API_BASE + path, {
+      ...opts,
+      headers: { 'Content-Type': 'application/json', ...(apiKey ? { 'X-API-Key': apiKey } : {}), ...(opts.headers || {}) }
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || data.ok === false) {
+      throw new Error((data.error && data.error.message) || ('API error ' + r.status));
+    }
+    return data;
+  }
+  function scheduleApiSave() {
+    if (!apiKey || applyingCloud) return;
+    clearTimeout(apiSaveTimer);
+    apiSaveTimer = setTimeout(saveToApi, 700);
+  }
+  async function saveToApi() {
+    if (!apiKey) return false;
+    try {
+      const r = await apiFetch('/api/v1/state', { method: 'PUT', body: JSON.stringify({ state }) });
+      if (r.applied === false && r.state) applyCloudState(r.state);
+      setApiStatus('🔑 API synced · ' + fmtINR(state.wallet));
+      return true;
+    } catch (e) {
+      setApiStatus('🔑 API sync failed — saved on this device');
+      return false;
+    }
+  }
+  async function loadFromApi() {
+    if (!apiKey) { setApiStatus('🔑 API: not connected — this device only'); return; }
+    try {
+      setApiStatus('🔑 Loading your API account…');
+      const r = await apiFetch('/api/v1/state');
+      const serverState = r.state;
+      if (serverState && (serverState._savedAt || 0) > (state._savedAt || 0)) {
+        applyCloudState(serverState);
+        toast('API account loaded — balance ' + fmtINR(state.wallet), 'ok');
+      } else {
+        await saveToApi();
+      }
+      setApiStatus('🔑 API synced · ' + fmtINR(state.wallet));
+    } catch (e) {
+      setApiStatus('🔑 API key invalid or offline — this device only');
+    }
+  }
+  function initApiSync() { loadFromApi(); }
+
+  async function createApiKey() {
+    const r = await apiFetch('/api/v1/register', { method: 'POST', body: '{}' });
+    apiKey = r.apiKey;
+    try { localStorage.setItem(API_KEY_STORAGE, apiKey); } catch {}
+    await saveToApi();
+    return apiKey;
+  }
+  async function connectApiKey(key) {
+    apiKey = String(key || '').trim();
+    if (!apiKey) throw new Error('Paste your API key first');
+    const r = await apiFetch('/api/v1/state');
+    try { localStorage.setItem(API_KEY_STORAGE, apiKey); } catch {}
+    if (r.state && (r.state._savedAt || 0) > (state._savedAt || 0)) applyCloudState(r.state);
+    else await saveToApi();
+    setApiStatus('🔑 API synced · ' + fmtINR(state.wallet));
+    return apiKey;
+  }
+  function disconnectApi() {
+    apiKey = null;
+    try { localStorage.removeItem(API_KEY_STORAGE); } catch {}
+    setApiStatus('🔑 API: not connected — this device only');
+  }
+
+  function openApiSheet() {
+    const masked = apiKey ? apiKey.slice(0, 12) + '…' + apiKey.slice(-4) : '';
+    openSheet(`
+      <div class="bm-head"><h3>Trading API</h3><button class="icon-btn" id="mX">✕</button></div>
+      <div style="font-size:12px;color:var(--muted);line-height:1.55">
+        Your practice account lives on the API server. Connect the same API key on any
+        phone/browser and the same balance, positions and history load there.
+        API base: <code style="color:#c7cbd3">${API_BASE}</code>
+      </div>
+      ${apiKey ? `
+      <div class="mudrex-input-box"><span class="mi-prefix" style="font-size:12px;white-space:nowrap">Your key</span>
+        <input type="text" id="apiKeyShow" readonly value="${masked}"></div>
+      <div style="display:flex;gap:8px">
+        <button class="proceed-btn ready-long" style="margin:0" id="apiCopyBtn">Copy full key</button>
+        <button class="proceed-btn" style="margin:0;background:var(--card2);color:#fff" id="apiSyncBtn">Sync now</button>
+        <button class="proceed-btn ready-short" style="margin:0" id="apiDiscBtn">Disconnect</button>
+      </div>` : `
+      <button class="proceed-btn ready-long" id="apiCreateBtn">Create my API key</button>
+      <div style="text-align:center;color:var(--muted);font-size:12px">— or paste an existing key —</div>
+      <div class="mudrex-input-box"><input type="text" id="apiKeyIn" placeholder="mpx_live_..."></div>
+      <button class="proceed-btn ready-long" id="apiConnectBtn">Connect with this key</button>`}
+    `);
+    $('mX').onclick = closeSheet;
+    if (apiKey) {
+      $('apiCopyBtn').onclick = async () => {
+        try { await navigator.clipboard.writeText(apiKey); toast('API key copied — keep it private', 'ok'); }
+        catch { $('apiKeyShow').value = apiKey; $('apiKeyShow').select(); toast('Copy the key shown above', 'info'); }
+      };
+      $('apiSyncBtn').onclick = async () => { await saveToApi(); toast('Synced to API server', 'ok'); closeSheet(); };
+      $('apiDiscBtn').onclick = () => { disconnectApi(); toast('API disconnected on this device', 'info'); closeSheet(); };
+    } else {
+      $('apiCreateBtn').onclick = async () => {
+        try {
+          const k = await createApiKey();
+          toast('API key created and account synced', 'ok');
+          openApiSheet();
+          const el = $('apiKeyShow'); if (el) el.value = k;
+        } catch (e) { toast('Could not create key: ' + e.message, 'err'); }
+      };
+      $('apiConnectBtn').onclick = async () => {
+        try {
+          await connectApiKey($('apiKeyIn').value);
+          toast('API account connected — balance ' + fmtINR(state.wallet), 'ok');
+          closeSheet();
+        } catch (e) { toast('Connect failed: ' + e.message, 'err'); }
+      };
+    }
+  }
+  $('cloudAuthBtn').onclick = openApiSheet;
 
   // =========================================================================
   // 11. INIT
@@ -2613,7 +2754,7 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
   setSide(state.side);
   updateFavIcon();
   updateBalanceUI();
-  initCloud();
+  initApiSync();
   loadAllCoins().then(() => selectCoin(state.selected));
 })();
 </script>

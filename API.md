@@ -1,77 +1,122 @@
-# Mudrex Futures Practice Terminal — API
+# Mudrex Futures Practice API
 
-Live page: https://smartphone786687-spec.github.io/Trading/
+Real-app style REST API for the practice terminal. Paper trading only — no real money.
 
-This is a paper-trading (practice) terminal. No real money, no real orders.
+**Base URL:** `https://mudrex-practice-api.smartphone786687.workers.dev`
+**Webpage:** https://smartphone786687-spec.github.io/Trading/
 
-## Cloud sync (same account on every device)
+Each API key is one practice account with ₹1,00,000 starting balance, stored on the
+server (Cloudflare Worker + D1). Connect the same key in the webpage
+(**Connect API** button) on any phone/browser and the same balance, positions,
+orders and history load there. Fees: 0.05% taker / 0.02% maker + 18% GST,
+deducted from the total balance on open and close. TP/SL/liquidation/funding
+are checked server-side on every API call.
 
-Tap **Sign in to sync** on the page and sign in with Google. Your balance,
-fees paid, open positions, open orders and history are saved to Firestore
-(`tradingAccounts/{your-uid}`) and load automatically on any device/browser
-where you sign in with the same Google account. Only you can read/write your
-own document (Firestore security rules). Cookies + localStorage remain as the
-offline backup on each device. If two devices change data, the newest save wins.
+## Auth
 
-Tap **Reset account** (then tap again to confirm) to reset to ₹1,00,000 and
-clear positions, orders and history — locally and in the cloud.
+Send your key in a header on every call except register/ticker:
 
-## Practice API (JavaScript, on the page)
+```
+X-API-Key: mpx_live_...
+```
+(`Authorization: Bearer mpx_live_...` also works.)
 
-Any script or AI agent running on the page can trade through
-`window.PracticeAPI` (alias `window.MudrexPracticeAPI`):
+Create a key (shown once — save it, it cannot be recovered; anyone with the
+key can trade that practice account):
 
-```js
-// Account
-PracticeAPI.getAccount()
-// -> { wallet, available, usedMargin, equity, totalFeesPaid, lastFee,
-//      openPositions, openOrders, cloudSynced, user }
-PracticeAPI.getBalance()      // total balance after fees (INR)
-PracticeAPI.getAvailable()    // available margin (INR)
-PracticeAPI.getPositions()    // open positions with live gross/net P&L
-PracticeAPI.getOrders()       // open limit/conditional orders
-PracticeAPI.getHistory()      // closed trades: gross, fees, net, roi
-
-// Market order (fee + 18% GST deducts from total balance immediately)
-await PracticeAPI.placeOrder({
-  symbol: 'BANANA',     // or 'BANANAUSDT'
-  side: 'LONG',         // or 'SHORT'
-  margin: 10000,        // INR, minimum 100
-  leverage: 3,          // 1-100
-  tp: 0, sl: 0          // optional take-profit / stop-loss price (USDT)
-})
-// -> { ok, entry, feeDeducted, account, position }
-
-// Limit / conditional order (fee deducts when it fills)
-await PracticeAPI.placeOrder({
-  symbol: 'BTC', side: 'LONG', margin: 5000, leverage: 5,
-  orderType: 'limit', price: 90000
-})
-
-// Close by position id or symbol; optional fraction (0.5 = close half)
-PracticeAPI.closePosition('BANANA')
-PracticeAPI.closePosition(positionId, 0.5)
-
-// Reset to ₹1,00,000 and clear everything (syncs to cloud if signed in)
-PracticeAPI.resetAccount()
-
-// Cloud
-await PracticeAPI.signIn()    // Google sign-in
-await PracticeAPI.signOut()
-await PracticeAPI.syncNow()   // force a cloud save
-PracticeAPI.user()            // { email, uid } or null
+```bash
+curl -X POST https://mudrex-practice-api.smartphone786687.workers.dev/api/v1/register
 ```
 
-Errors are thrown with a readable message, e.g. insufficient available
-balance (margin + fee/GST), margin below ₹100, or live price unavailable.
+## Endpoints
 
-## Notes
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/api/v1/register` | Create API key + ₹1,00,000 account |
+| GET | `/api/v1/ticker?symbol=BANANAUSDT` | Live mark price (public, no key) |
+| GET | `/api/v1/account` | Wallet, available, used margin, equity, fees paid |
+| GET | `/api/v1/balance` | Balance summary |
+| GET | `/api/v1/positions` | Open positions with live P&L, net, ROI |
+| GET | `/api/v1/orders` | Open limit/conditional orders |
+| GET | `/api/v1/history?limit=50` | Closed trades with fees/net/ROI |
+| POST | `/api/v1/order` | Place market/limit/conditional order |
+| POST | `/api/v1/position/close` | Close position (`id` or `symbol`, optional `fraction`) |
+| DELETE | `/api/v1/order?id=...` | Cancel open order |
+| POST | `/api/v1/reset` | Reset account to ₹1,00,000, clear everything |
+| GET/PUT | `/api/v1/state` | Full account state (used by the webpage to sync) |
 
-- Fees: 0.05% taker / 0.02% maker + 18% GST, deducted from the total
-  balance on open and on close, like Mudrex INR futures.
-- A public HTTP REST API (callable from outside a browser, Mudrex-style)
-  needs a server component (e.g. a Cloudflare Worker or Firebase Cloud
-  Functions) with API-key auth. The page API above covers in-browser and
-  AI-agent use; ask before exposing any key-based endpoint publicly.
-- Never share your Google account or any API key with withdrawal/trading
-  permission on a real exchange.
+## Examples
+
+```bash
+KEY=mpx_live_your_key_here
+BASE=https://mudrex-practice-api.smartphone786687.workers.dev
+
+# Account
+curl -H "X-API-Key: $KEY" $BASE/api/v1/account
+
+# Market long: ₹10,000 margin, 3x, BANANA
+curl -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"symbol":"BANANA","side":"LONG","margin":10000,"leverage":3}' \
+  $BASE/api/v1/order
+
+# Limit order with TP/SL
+curl -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"symbol":"BTC","side":"LONG","margin":5000,"leverage":5,"orderType":"limit","price":90000,"tp":95000,"sl":88000}' \
+  $BASE/api/v1/order
+
+# Close position
+curl -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"symbol":"BANANA"}' $BASE/api/v1/position/close
+
+# Reset account
+curl -X POST -H "X-API-Key: $KEY" $BASE/api/v1/reset
+```
+
+Python (for an AI agent / bot):
+
+```python
+import requests
+BASE = "https://mudrex-practice-api.smartphone786687.workers.dev"
+H = {"X-API-Key": "mpx_live_your_key_here"}
+
+print(requests.get(BASE + "/api/v1/account", headers=H).json())
+r = requests.post(BASE + "/api/v1/order", headers=H,
+                  json={"symbol": "BANANA", "side": "LONG", "margin": 10000, "leverage": 3})
+print(r.json())
+print(requests.get(BASE + "/api/v1/positions", headers=H).json())
+```
+
+## Order fields
+
+- `symbol` — `BANANA` or `BANANAUSDT` (USDT added automatically)
+- `side` — `LONG` or `SHORT`
+- `margin` — INR, minimum ₹100; margin + fee/GST must fit available balance
+- `leverage` — 1–100
+- `orderType` — `market` (default), `limit`, `conditional`
+- `price` — required for limit/conditional (fee deducts when it fills)
+- `tp`, `sl` — optional take-profit / stop-loss prices
+- `marginMode` — `Isolated` (default) or `Cross`
+
+Errors return `{ "ok": false, "error": { "code": "...", "message": "..." } }`
+with HTTP 400/401/404/502.
+
+## In-page JavaScript API
+
+On the webpage itself, `window.PracticeAPI` (alias `MudrexPracticeAPI`) trades
+the same account from the browser console or a script on the page:
+
+```js
+PracticeAPI.getAccount()
+await PracticeAPI.placeOrder({ symbol:'BANANA', side:'LONG', margin:10000, leverage:3 })
+await PracticeAPI.closePosition('BANANA')
+PracticeAPI.getPositions(); PracticeAPI.getHistory(); PracticeAPI.resetAccount()
+PracticeAPI.apiBase; PracticeAPI.apiKey(); PracticeAPI.createApiKey(); PracticeAPI.connectApiKey(key)
+```
+
+## Server
+
+Source: `api/worker.js` in this repo (Cloudflare Worker + D1 database
+`mudrex-practice`). Live prices: Binance futures with Bitget/Gate/Binance-spot
+fallbacks (Binance geo-blocks some server IPs). Google sign-in cloud sync
+(Firestore) from the earlier version remains in the page code but is dormant;
+the API key is the sync method now.
