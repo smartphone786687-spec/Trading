@@ -473,6 +473,12 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
 .toast.err { border-left: 3px solid var(--red); }
 .toast.info { border-left: 3px solid var(--purple); }
 
+.cloud-btn {
+  padding: 5px 10px; border-radius: 999px; background: var(--card2);
+  border: 1px solid var(--line2); color: #e2e5ec; font-size: 11.5px; font-weight: 700;
+}
+.cloud-btn.reset { color: var(--red); border-color: rgba(224,69,86,0.4); }
+.cloud-btn.confirm { background: var(--red); color: #fff; border-color: var(--red); }
 .pos { color: var(--green); }
 .neg { color: var(--red); }
 .warn { color: var(--amber); }
@@ -638,6 +644,13 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
         <span>Equity (uP&amp;L − est. exit fee): <b id="equityDisplay">₹1,00,000.00</b></span>
         <span id="lastFeeDisplay" class="muted">No fee deducted yet</span>
       </div>
+      <div class="meta-row" style="margin-top:-4px;align-items:center">
+        <span id="cloudStatus">☁ Cloud sync: off — this device only</span>
+        <span style="display:flex;gap:6px">
+          <button class="cloud-btn" id="cloudAuthBtn">Sign in to sync</button>
+          <button class="cloud-btn reset" id="resetAccountBtn">Reset account</button>
+        </span>
+      </div>
 
       <div class="bal-row">
         <span id="orderByLbl">Order Margin (INR)</span>
@@ -716,6 +729,9 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
 <!-- TOASTS -->
 <div class="toast-wrap" id="toastWrap"></div>
 
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
 <script>
 (() => {
   const $ = id => document.getElementById(id);
@@ -864,6 +880,7 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
     state._savedAt = Date.now();
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
     writeCookies(state);
+    scheduleCloudSave();
   }
 
   let state = loadState();
@@ -2121,6 +2138,12 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
       <div class="mudrex-input-box"><span class="mi-prefix" style="font-size:12px;white-space:nowrap">USDT/INR</span><input type="number" id="sFx" step="0.1" value="${state.fx}"></div>
       <div class="mudrex-input-box"><span class="mi-prefix" style="font-size:12px;white-space:nowrap">Taker %</span><input type="number" id="sTaker" step="0.005" value="${state.takerFee}"></div>
       <div class="mudrex-input-box"><span class="mi-prefix" style="font-size:12px;white-space:nowrap">Maker %</span><input type="number" id="sMaker" step="0.005" value="${state.makerFee}"></div>
+      <div style="font-size:11.5px;color:var(--muted);line-height:1.55;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px">
+        <b style="color:#fff">Practice API</b> — any script or AI agent on this page can trade with:<br>
+        <code style="color:#c7cbd3">await PracticeAPI.placeOrder({symbol:'BANANA', side:'LONG', margin:1000, leverage:3})</code><br>
+        Also: <code style="color:#c7cbd3">getAccount() · getPositions() · closePosition(id) · getHistory() · resetAccount()</code>.
+        Sign in above and the same account loads on every device.
+      </div>
       <div style="display:flex;gap:8px">
         <button class="proceed-btn ready-long" style="margin:0" id="sSave">Save</button>
         <button class="proceed-btn ready-short" style="margin:0" id="sReset">Reset All</button>
@@ -2139,9 +2162,7 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
         $('sReset').textContent = 'Tap Again to Reset';
         return;
       }
-      state.wallet = 100000; state.initialFund = 100000; state.totalFeesPaid = 0; state.lastFee = null;
-      state.positions = []; state.orders = []; state.history = [];
-      saveState(); updateBalanceUI(); updateChartPosStrip(); updateTradeEstimates(); drawChart(); switchSheetTab('trade');
+      resetAccount();
       toast('Account reset to ₹1,00,000', 'info'); closeSheet();
     };
   }
@@ -2290,8 +2311,298 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
   document.addEventListener('visibilitychange', () => { if (document.hidden) saveState(); });
   setInterval(updateHeaderAndStats, 1000);
 
+
   // =========================================================================
-  // 10. INIT
+  // 10. CLOUD SYNC (Firebase) + RESET + PRACTICE API
+  // Same Google account on any device = same practice account everywhere.
+  // Data lives in Firestore tradingAccounts/{uid}; rules allow only the
+  // signed-in owner to read/write their own document. Cookies/localStorage
+  // remain the offline backup on each device.
+  // =========================================================================
+  const FIREBASE_CONFIG = {
+    apiKey: 'AIzaSyBcii05edo8XT-Pjh_MOzrtukaSbBvfit0',
+    authDomain: 'festive-jewels.firebaseapp.com',
+    projectId: 'festive-jewels',
+    storageBucket: 'festive-jewels.firebasestorage.app',
+    messagingSenderId: '539177253747',
+    appId: '1:539177253747:web:86e295846ee34313a6e306'
+  };
+  let cloudUser = null;
+  let cloudDb = null;
+  let cloudSaveTimer = null;
+  let cloudUnsub = null;
+  let applyingCloud = false;
+
+  function setCloudStatus(text) {
+    const el = $('cloudStatus');
+    if (el) el.textContent = text;
+    const btn = $('cloudAuthBtn');
+    if (btn) btn.textContent = cloudUser ? 'Sign out' : 'Sign in to sync';
+  }
+
+  function cloudDoc() {
+    return cloudDb.collection('tradingAccounts').doc(cloudUser.uid);
+  }
+
+  function scheduleCloudSave() {
+    if (!cloudUser || !cloudDb || applyingCloud) return;
+    clearTimeout(cloudSaveTimer);
+    cloudSaveTimer = setTimeout(saveToCloud, 700);
+  }
+
+  async function saveToCloud() {
+    if (!cloudUser || !cloudDb) return false;
+    try {
+      await cloudDoc().set({
+        stateJson: JSON.stringify(state),
+        wallet: state.wallet,
+        totalFeesPaid: state.totalFeesPaid || 0,
+        savedAt: state._savedAt,
+        updatedAt: Date.now(),
+        email: cloudUser.email || ''
+      });
+      setCloudStatus('☁ Synced · ' + (cloudUser.email || 'signed in'));
+      return true;
+    } catch (e) {
+      setCloudStatus('☁ Sync failed — saved on this device only');
+      return false;
+    }
+  }
+
+  function applyCloudState(cloudState) {
+    applyingCloud = true;
+    try {
+      state = { ...cloneDefault(), ...cloudState };
+      if (!Array.isArray(state.positions)) state.positions = [];
+      if (!Array.isArray(state.orders)) state.orders = [];
+      if (!Array.isArray(state.history)) state.history = [];
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
+      writeCookies(state);
+      $('tbTfBtn').textContent = state.interval;
+      $('mmToggleBtn').textContent = state.marginMode;
+      $('oneClickBtn').classList.toggle('on', state.oneClick);
+      $('oneClickBtn').textContent = state.oneClick ? '⚡ 1-Click ON' : '⚡ Enable 1-Click';
+      $('levPillVal').textContent = state.leverage + 'x';
+      $('sideLongBtn').className = state.side === 'LONG' ? 'active-long' : '';
+      $('sideShortBtn').className = state.side === 'SHORT' ? 'active-short' : '';
+      updateFavIcon();
+      updateBalanceUI();
+      updateTradeEstimates();
+      updateChartPosStrip();
+      switchSheetTab(activeSheetTab);
+      selectCoin(state.selected);
+    } finally {
+      applyingCloud = false;
+    }
+  }
+
+  async function loadFromCloud() {
+    if (!cloudUser || !cloudDb) return;
+    try {
+      const snap = await cloudDoc().get();
+      if (snap.exists) {
+        const data = snap.data() || {};
+        const cloudState = data.stateJson ? JSON.parse(data.stateJson) : null;
+        if (cloudState && (cloudState._savedAt || 0) > (state._savedAt || 0)) {
+          applyCloudState(cloudState);
+          toast('Cloud account loaded — balance ' + fmtINR(state.wallet), 'ok');
+        } else {
+          await saveToCloud();
+        }
+      } else {
+        await saveToCloud();
+        toast('Cloud sync on — this account will load on every device you sign in on', 'ok');
+      }
+      setCloudStatus('☁ Synced · ' + (cloudUser.email || 'signed in'));
+      // Live updates from your other devices.
+      if (cloudUnsub) cloudUnsub();
+      cloudUnsub = cloudDoc().onSnapshot(snap2 => {
+        if (!snap2.exists || applyingCloud) return;
+        const d = snap2.data() || {};
+        if (!d.stateJson || (d.savedAt || 0) <= (state._savedAt || 0)) return;
+        try { applyCloudState(JSON.parse(d.stateJson)); } catch {}
+      }, () => {});
+    } catch (e) {
+      setCloudStatus('☁ Sync unavailable — saved on this device only');
+    }
+  }
+
+  function initCloud() {
+    if (typeof firebase === 'undefined' || !firebase.initializeApp) {
+      setCloudStatus('☁ Cloud unavailable — this device only');
+      return;
+    }
+    try {
+      if (!firebase.apps.length) firebase.initializeApp(FIREBASE_CONFIG);
+      cloudDb = firebase.firestore();
+      firebase.auth().onAuthStateChanged(user => {
+        cloudUser = user || null;
+        if (cloudUser) {
+          setCloudStatus('☁ Loading your cloud account…');
+          loadFromCloud();
+        } else {
+          if (cloudUnsub) { cloudUnsub(); cloudUnsub = null; }
+          setCloudStatus('☁ Cloud sync: off — this device only');
+        }
+      });
+      firebase.auth().getRedirectResult().catch(() => {});
+    } catch (e) {
+      setCloudStatus('☁ Cloud unavailable — this device only');
+    }
+  }
+
+  async function cloudSignIn() {
+    if (typeof firebase === 'undefined') { toast('Cloud sign-in unavailable right now', 'err'); return; }
+    const provider = new firebase.auth.GoogleAuthProvider();
+    try {
+      await firebase.auth().signInWithPopup(provider);
+    } catch (e) {
+      // Popup blocked (common in in-app browsers): fall back to redirect.
+      try { await firebase.auth().signInWithRedirect(provider); }
+      catch { toast('Sign-in failed — try opening this page in Chrome', 'err'); }
+    }
+  }
+
+  $('cloudAuthBtn').onclick = async () => {
+    if (cloudUser) {
+      await saveToCloud();
+      try { await firebase.auth().signOut(); } catch {}
+      toast('Signed out — data stays saved in your cloud account', 'info');
+    } else {
+      cloudSignIn();
+    }
+  };
+
+  // ---- Reset account (button + API + settings all use this) ----
+  function resetAccount() {
+    state.wallet = 100000;
+    state.initialFund = 100000;
+    state.totalFeesPaid = 0;
+    state.lastFee = null;
+    state.positions = [];
+    state.orders = [];
+    state.history = [];
+    saveState();
+    updateBalanceUI();
+    updateChartPosStrip();
+    updateTradeEstimates();
+    drawChart();
+    switchSheetTab('trade');
+    return apiGetAccount();
+  }
+
+  let resetArmed = false;
+  let resetArmTimer = null;
+  $('resetAccountBtn').onclick = () => {
+    const btn = $('resetAccountBtn');
+    if (!resetArmed) {
+      resetArmed = true;
+      btn.textContent = 'Tap again to reset';
+      btn.classList.add('confirm');
+      clearTimeout(resetArmTimer);
+      resetArmTimer = setTimeout(() => {
+        resetArmed = false;
+        btn.textContent = 'Reset account';
+        btn.classList.remove('confirm');
+      }, 3500);
+      return;
+    }
+    clearTimeout(resetArmTimer);
+    resetArmed = false;
+    btn.textContent = 'Reset account';
+    btn.classList.remove('confirm');
+    resetAccount();
+    toast('Account reset to ₹1,00,000' + (cloudUser ? ' — synced to cloud' : ''), 'info');
+  };
+
+  // ---- Practice API: trade from any script / AI agent on this page ----
+  function apiGetAccount() {
+    const equity = (Number(state.wallet) || 0) + state.positions.reduce((sum, p) => {
+      const x = getPositionPnl(p);
+      return sum + x.gross - x.estExitFee;
+    }, 0);
+    return {
+      wallet: state.wallet,
+      available: getAvail(),
+      usedMargin: getUsedMargin(),
+      equity,
+      totalFeesPaid: state.totalFeesPaid || 0,
+      lastFee: state.lastFee,
+      openPositions: state.positions.length,
+      openOrders: state.orders.length,
+      cloudSynced: !!cloudUser,
+      user: cloudUser ? cloudUser.email : null
+    };
+  }
+
+  async function apiPlaceOrder(opts = {}) {
+    let symbol = String(opts.symbol || state.selected).toUpperCase();
+    if (!symbol.endsWith('USDT')) symbol += 'USDT';
+    const side = String(opts.side || 'LONG').toUpperCase();
+    if (side !== 'LONG' && side !== 'SHORT') throw new Error('side must be LONG or SHORT');
+    const margin = Number(opts.margin);
+    if (!Number.isFinite(margin) || margin < 100) throw new Error('margin must be at least ₹100');
+    const leverage = Math.max(1, Math.min(100, Math.round(Number(opts.leverage) || state.leverage)));
+    const orderType = String(opts.orderType || 'market').toLowerCase();
+    const tp = Number(opts.tp) || 0;
+    const sl = Number(opts.sl) || 0;
+    const maker = orderType === 'limit';
+    const fee = calcFee(margin * leverage, maker);
+    if (margin + fee > getAvail() + 0.01) {
+      throw new Error(`Insufficient available balance: need ${fmtINR(margin + fee)} (margin ${fmtINR(margin)} + fee/GST ${fmtINR(fee)}), available ${fmtINR(getAvail())}`);
+    }
+    if (orderType === 'market') {
+      let px = getPrice(symbol);
+      if (!Number.isFinite(px)) {
+        const r = await fetch(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${symbol}`);
+        if (r.ok) { const d = await r.json(); px = Number(d.markPrice); }
+      }
+      if (!Number.isFinite(px) || px <= 0) throw new Error('Live price unavailable for ' + symbol);
+      const feePaid = openPos(symbol, side, px, margin, leverage, opts.marginMode || state.marginMode, tp, sl, false);
+      updateBalanceUI(); updateChartPosStrip(); drawChart();
+      return { ok: true, type: 'market', symbol, side, entry: px, margin, leverage, feeDeducted: feePaid, account: apiGetAccount(), position: { ...state.positions[0] } };
+    }
+    const target = Number(opts.price);
+    if (!Number.isFinite(target) || target <= 0) throw new Error('price is required for limit/conditional orders');
+    const order = {
+      id: 'O' + Date.now(), symbol, side, type: orderType, price: target,
+      margin, leverage, marginMode: opts.marginMode || state.marginMode, tp, sl,
+      at: new Date().toLocaleTimeString()
+    };
+    state.orders.unshift(order);
+    saveState(); updateBalanceUI();
+    return { ok: true, type: orderType, order: { ...order }, account: apiGetAccount() };
+  }
+
+  function apiClosePosition(idOrSymbol, frac = 1) {
+    const p = state.positions.find(x => x.id === idOrSymbol)
+      || state.positions.find(x => x.symbol === String(idOrSymbol || '').toUpperCase())
+      || state.positions.find(x => x.symbol === String(idOrSymbol || '').toUpperCase() + 'USDT');
+    if (!p) throw new Error('No open position found for ' + idOrSymbol);
+    closePos(p.id, 'API Close', Math.max(0.01, Math.min(1, Number(frac) || 1)));
+    return { ok: true, account: apiGetAccount(), lastTrade: state.history[0] || null };
+  }
+
+  window.PracticeAPI = {
+    version: '1.0',
+    getAccount: apiGetAccount,
+    getBalance: () => state.wallet,
+    getAvailable: () => getAvail(),
+    getPositions: () => state.positions.map(p => ({ ...p, ...getPositionPnl(p) })),
+    getOrders: () => state.orders.map(o => ({ ...o })),
+    getHistory: () => state.history.map(h => ({ ...h })),
+    placeOrder: apiPlaceOrder,
+    closePosition: apiClosePosition,
+    resetAccount,
+    signIn: cloudSignIn,
+    signOut: async () => { await saveToCloud(); if (typeof firebase !== 'undefined') await firebase.auth().signOut(); },
+    syncNow: saveToCloud,
+    user: () => cloudUser ? { email: cloudUser.email, uid: cloudUser.uid } : null
+  };
+  window.MudrexPracticeAPI = window.PracticeAPI;
+
+  // =========================================================================
+  // 11. INIT
   // =========================================================================
   $('tbTfBtn').textContent = state.interval;
   $('tfPopover').querySelectorAll('button').forEach(x => x.classList.toggle('active', x.dataset.tf === state.interval));
@@ -2302,6 +2613,7 @@ input[type="range"].lev-slider::-webkit-slider-thumb {
   setSide(state.side);
   updateFavIcon();
   updateBalanceUI();
+  initCloud();
   loadAllCoins().then(() => selectCoin(state.selected));
 })();
 </script>
